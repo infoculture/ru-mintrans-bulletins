@@ -14,7 +14,6 @@
 | Объём | исходные файлы 135 МБ; 96 028 чисел из таблиц; 1 940 точек ключевых рядов |
 | Форматы | исходные doc, docx, pdf, rar; база DuckDB; таблицы Parquet |
 | Дата загрузки | 13.12.2026 |
-| Карточка набора | [repository.nsedc.ru/dataset/ru-mintrans-bulletins](https://repository.nsedc.ru/dataset/ru-mintrans-bulletins) |
 
 ## Содержание бюллетеня
 
