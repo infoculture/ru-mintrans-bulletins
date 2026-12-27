@@ -22,6 +22,7 @@ W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = f"{{{W_NS}}}"
 CAPTION_MAX_CHARS = 300
 PDF_CAPTION_ZONE_PT = 60
+PDF_SHORT_CAPTION_RE = re.compile(r"^\d+\)\s*\(")
 
 
 @dataclass
@@ -154,6 +155,14 @@ def read_docx(path: Path) -> Content:
 # --- PDF -----------------------------------------------------------------------------------
 
 
+def pdf_caption(lines: list[str]) -> str:
+    """Подпись PDF; отдельная строка со сноской не должна вытеснять заголовок."""
+    caption = clean_cell(" ".join(lines[-2:]))
+    if len(lines) > 2 and PDF_SHORT_CAPTION_RE.match(caption):
+        caption = clean_cell(" ".join(lines[-3:]))
+    return caption[:CAPTION_MAX_CHARS]
+
+
 def read_pdf(path: Path) -> Content:
     import pdfplumber
 
@@ -173,7 +182,7 @@ def read_pdf(path: Path) -> Content:
                 if top > 1:
                     zone = page.crop((0, max(0, top - PDF_CAPTION_ZONE_PT), page.width, top))
                     lines = [ln for ln in (zone.extract_text() or "").splitlines() if ln.strip()]
-                    caption = clean_cell(" ".join(lines[-2:]))[:CAPTION_MAX_CHARS]
+                    caption = pdf_caption(lines)
                 content.tables.append(Table(rows, f"page {number}", caption=caption))
     content.text = "\f".join(texts)
     return content

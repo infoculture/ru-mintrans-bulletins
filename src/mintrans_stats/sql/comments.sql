@@ -1,9 +1,9 @@
 -- Описания таблиц, столбцов и представлений; выполнять после schema.sql и views.sql.
-COMMENT ON TABLE issues IS 'Выпуски бюллетеня: один документ сайта — один выпуск за период нарастающим итогом';
-COMMENT ON COLUMN issues.report_period IS 'Период выпуска: 2025-01..09 — январь–сентябрь 2025';
-COMMENT ON COLUMN issues.in_section IS 'Выпуск есть в разделе «Статистика» (иначе найден поиском по сайту)';
+COMMENT ON TABLE issues IS 'Выпуски бюллетеня: документ сайта или отдельный файл — один выпуск за период нарастающим итогом';
+COMMENT ON COLUMN issues.report_period IS 'Период выпуска: 2025-01..12 — январь–декабрь 2025';
+COMMENT ON COLUMN issues.in_section IS 'Выпуск есть в разделе «Статистика» (иначе найден поиском или опубликован отдельно)';
 COMMENT ON TABLE files IS 'Файлы выпусков (doc, docx, pdf, rar), скачанные с сайта';
-COMMENT ON COLUMN files.site_type IS 'Тип файла по карточке документа на сайте';
+COMMENT ON COLUMN files.site_type IS 'Тип файла по карточке документа или странице-источнику';
 COMMENT ON COLUMN files.detected_type IS 'Тип файла по содержимому';
 COMMENT ON TABLE source_tables IS 'Таблицы, извлечённые из файлов; CSV лежит в data/tables';
 COMMENT ON COLUMN source_tables.member IS 'Файл внутри архива, если таблица из архива';
@@ -18,9 +18,9 @@ COMMENT ON COLUMN table_values.col_period IS 'Период столбца по �
 COMMENT ON COLUMN table_values.value_raw IS 'Текст ячейки как в источнике';
 COMMENT ON COLUMN table_values.value_note IS 'Сноска при числе: 2) или *';
 COMMENT ON TABLE core_observations IS 'Ключевые показатели из всех выпусков, с повторами одного периода';
-COMMENT ON COLUMN core_observations.flags IS 'unit_suspect — значение в 100+ раз больше медианы ряда';
+COMMENT ON COLUMN core_observations.flags IS 'unit_suspect — значение в 100+ раз больше медианы ряда; typo_suspect — вероятная опечатка источника, см. checks';
 COMMENT ON TABLE core_series IS 'Ключевые ряды без повторов: значение из самого позднего выпуска';
-COMMENT ON TABLE checks IS 'Проверки: total_vs_sum — итог против суммы видов; revision — пересмотры между выпусками; unit_suspect — вероятно другая единица';
+COMMENT ON TABLE checks IS 'Проверки: total_vs_sum — итог против суммы видов; revision — пересмотры между выпусками; unit_suspect — вероятно другая единица; typo_suspect — вероятная опечатка, expected вычислено по напечатанному темпу';
 COMMENT ON TABLE build_info IS 'Сведения о сборке базы';
 COMMENT ON VIEW series IS 'core_series с названиями показателей и видов транспорта';
 COMMENT ON VIEW annual_series IS 'Годовые значения ключевых рядов (январь–декабрь)';

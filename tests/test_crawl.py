@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from conftest import fixture_html
 from mintrans_stats.crawl import run_crawl
@@ -74,7 +75,9 @@ def read(path):
 
 def test_run_crawl_keeps_only_bulletins(make_client, settings):
     log: list[str] = []
-    summary = run_crawl(make_client(make_site(log)), settings, queries=["бюллетень"])
+    summary = run_crawl(
+        make_client(make_site(log)), settings, queries=["бюллетень"], supplemental_urls=[]
+    )
 
     documents = {d["document_id"]: d for d in read(settings.catalog_dir / "documents.jsonl")}
     assert list(documents) == ["12182", "9103"]  # по убыванию id; доклад и приказ отброшены
@@ -109,9 +112,9 @@ def test_run_crawl_keeps_only_bulletins(make_client, settings):
 def test_run_crawl_uses_cached_cards_on_rerun(make_client, settings):
     log: list[str] = []
     client = make_client(make_site(log))
-    run_crawl(client, settings, queries=[])
+    run_crawl(client, settings, queries=[], supplemental_urls=[])
     first = len(log)
-    run_crawl(client, settings, queries=[])
+    run_crawl(client, settings, queries=[], supplemental_urls=[])
     assert len(log) - first == 1  # снова только список раздела, карточка из кеша
 
 
@@ -124,7 +127,7 @@ def test_run_crawl_records_missing_card(make_client, settings):
             return httpx.Response(404)
         return handler(request)
 
-    summary = run_crawl(make_client(broken), settings, queries=[])
+    summary = run_crawl(make_client(broken), settings, queries=[], supplemental_urls=[])
     assert summary["errors"] and "12182" in summary["errors"][0]["url"]
     assert summary["files"] == 0
 
@@ -146,6 +149,109 @@ def test_run_crawl_continues_after_broken_card(make_client, settings):
         body = pages.get(request.url.path)
         return httpx.Response(200, text=body) if body else httpx.Response(404)
 
-    summary = run_crawl(make_client(handler), settings, queries=[])
+    summary = run_crawl(make_client(handler), settings, queries=[], supplemental_urls=[])
     assert [e["url"] for e in summary["errors"]] == ["https://mintrans.gov.ru/documents/7/1"]
     assert summary["bulletins"] == 2 and summary["files"] == 2
+
+
+def test_run_crawl_collects_bulletin_from_sitting(make_client, settings):
+    url = "https://mintrans.gov.ru/ministry/councils/1/advsittings/87"
+    sitting = """
+    <h1>Материалы к итоговой коллегии Министерства транспорта Российской Федерации</h1>
+    <span>Опубликовано: 24 Февраля 2026</span>
+    <div class="file-item">
+      <a href="/file/557796">3. ТРАНСПОРТ РОССИИ. ИНФОРМАЦИОННО-СТАТИСТИЧЕСКИЙ БЮЛЛЕТЕНЬ.
+      ЯНВАРЬ – ДЕКАБРЬ 2025 ГОДА</a><span>(1222 kB)</span>
+    </div>
+    <div class="file-item"><a href="/file/557797">4. ДОКЛАД О РЕЗУЛЬТАТАХ</a></div>
+    """
+
+    def handler(request):
+        if request.url.path == "/ministry/results/180/documents":
+            return httpx.Response(200, text=listing([]))
+        if request.url.path == "/ministry/councils/1/advsittings/87":
+            return httpx.Response(200, text=sitting)
+        return httpx.Response(404)
+
+    summary = run_crawl(make_client(handler), settings, queries=[], supplemental_urls=[url])
+    documents = read(settings.catalog_dir / "documents.jsonl")
+    assert len(documents) == 1
+    document = documents[0]
+    assert document["document_id"] == "-557796"
+    assert document["document_url"] == url
+    assert document["published_at"] == document["listed_date"] == "2026-02-24"
+    assert document["title"].endswith("ЯНВАРЬ – ДЕКАБРЬ 2025 ГОДА")
+    assert document["sources"] == [{"kind": "sitting", "url": url}]
+
+    files = read(settings.catalog_dir / "files.jsonl")
+    assert len(files) == 1
+    assert files[0]["file_id"] == "557796"
+    assert files[0]["file_size"] == "1222 kB"
+    assert files[0]["file_type"] == "pdf"
+    assert files[0]["file_title"] == document["title"]
+    assert summary["bulletins"] == 1 and summary["files"] == 1
+    assert summary["documents_found"] == 1 and summary["errors"] == []
+    assert summary["bulletins_outside_sections"] == ["-557796"]
+
+
+SITTING_URL = "https://mintrans.gov.ru/ministry/councils/1/advsittings/87"
+SITTING = """
+<h1>Материалы к итоговой коллегии</h1><span>Опубликовано: 24 Февраля 2026</span>
+<div class="file-item"><a href="/file/557796">3. ТРАНСПОРТ РОССИИ.
+ИНФОРМАЦИОННО-СТАТИСТИЧЕСКИЙ БЮЛЛЕТЕНЬ. ЯНВАРЬ – ДЕКАБРЬ 2025 ГОДА</a></div>
+"""
+
+
+def sitting_site(state: dict):
+    """Сайт с пустым разделом; ``state`` меняет страницу коллегии, список и карточку."""
+
+    def handler(request):
+        path = request.url.path
+        if path == "/ministry/results/180/documents":
+            return httpx.Response(200, text=state.get("section", listing([])))
+        if path == "/ministry/councils/1/advsittings/87" and state["sitting"] is not None:
+            return httpx.Response(200, text=state["sitting"])
+        if path == "/documents/7/15999" and "card" in state:
+            return httpx.Response(200, text=state["card"])
+        return httpx.Response(404)
+
+    return handler
+
+
+@pytest.mark.parametrize("broken", [None, "<h1>Материалы</h1><p>вёрстка сменилась</p>"])
+def test_run_crawl_keeps_sitting_bulletin_when_page_fails(make_client, settings, broken):
+    state = {"sitting": SITTING}
+    client = make_client(sitting_site(state))
+    run_crawl(client, settings, queries=[], supplemental_urls=[SITTING_URL])
+    before = [read(settings.catalog_dir / f"{name}.jsonl") for name in ("documents", "files")]
+    assert [d["document_id"] for d in before[0]] == ["-557796"]
+
+    state["sitting"] = broken  # 404 или страница без бюллетеня
+    summary = run_crawl(client, settings, queries=[], supplemental_urls=[SITTING_URL], refresh=True)
+    assert [e["url"] for e in summary["errors"]] == [SITTING_URL]
+    after = [read(settings.catalog_dir / f"{name}.jsonl") for name in ("documents", "files")]
+    assert after == before
+
+
+def test_run_crawl_reports_sitting_without_bulletin_on_first_run(make_client, settings):
+    client = make_client(sitting_site({"sitting": "<h1>Материалы</h1>"}))
+    summary = run_crawl(client, settings, queries=[], supplemental_urls=[SITTING_URL])
+    assert len(summary["errors"]) == 1 and summary["bulletins"] == 0
+
+
+def test_run_crawl_prefers_card_over_sitting_for_same_period(make_client, settings):
+    title = "ТРАНСПОРТ РОССИИ. Информационно-статистический бюллетень. 2025 год"
+    state = {"sitting": SITTING}
+    client = make_client(sitting_site(state))
+    run_crawl(client, settings, queries=[], supplemental_urls=[SITTING_URL])
+
+    state["section"] = listing([("/documents/7/15999", title, "10 Апреля 2026")])
+    state["card"] = (
+        f'<div class="content"><h1>{title}</h1><ul class="download-list">'
+        '<li class="download-list-item pdf"><a href="/file/600001">Бюллетень</a></li></ul></div>'
+    )
+    summary = run_crawl(client, settings, queries=[], supplemental_urls=[SITTING_URL])
+    documents = read(settings.catalog_dir / "documents.jsonl")
+    assert [d["document_id"] for d in documents] == ["15999"]
+    assert [f["file_id"] for f in read(settings.catalog_dir / "files.jsonl")] == ["600001"]
+    assert summary["errors"] == [] and summary["documents_found"] == 1

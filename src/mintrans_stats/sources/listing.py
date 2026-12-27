@@ -68,14 +68,14 @@ def parse_listing(html: str) -> list[DocumentRef]:
     refs: list[DocumentRef] = []
     seen: set[str] = set()
 
-    for item in soup.select(".document-list .document-list-item"):
+    for item in soup.select(".document-list .document-list-item, .docs__section-item"):
         link = next(
             (a for a in item.find_all("a", href=True) if document_ref_from_href(a["href"])),
             None,
         )
         if link is None:
             continue
-        date_el = item.select_one(".date-span")
+        date_el = item.select_one(".date-span, .docs__section-item-date")
         ref = document_ref_from_href(
             link["href"],
             title=normalize_text(link.get_text(" ")),

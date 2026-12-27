@@ -10,7 +10,7 @@
 * ``bulletin_core_series.csv`` — тот же ряд без повторов: для каждого показателя, вида и
   периода берётся значение из самого позднего выпуска (последний пересмотр);
 * ``bulletin_checks.csv`` — проверки: итог против суммы видов транспорта, расхождения одного
-  и того же значения в разных выпусках.
+  и того же значения в разных выпусках, вероятные опечатки источника.
 """
 
 from __future__ import annotations
@@ -103,6 +103,7 @@ CORE_FIELDS = [
     "indicator", "mode", "period", "year", "month_from", "month_to", "value", "unit",
     "row_label", "document_id", "report_period", "table_id", "flags",
 ]  # fmt: skip
+TYPO_TOLERANCE = 0.001  # невязка суммы после подстановки, доля итога: погрешность округления темпа
 UNIT_JUMP = 100  # во столько раз значение отличается от медианы ряда — вероятно, другая единица
 
 
@@ -135,10 +136,19 @@ def detect_unit(text: str) -> str:
 
 
 def bulletin_documents(settings: Settings) -> dict[str, dict]:
-    """Выпуски бюллетеня: document_id → {title, period}."""
+    """Выпуски бюллетеня: document_id → {title, period}.
+
+    Манифест скачивания хранит и файлы выпусков, которых в каталоге больше нет (например, выпуск
+    из материалов коллегии заменила обычная карточка). Такие выпуски пропускаются.
+    """
+    catalog = settings.catalog_dir / "documents.jsonl"
+    current = {d["document_id"] for d in read_jsonl(catalog)} if catalog.is_file() else None
     docs: dict[str, dict] = {}
     for row in read_jsonl(settings.catalog_dir / "downloads.jsonl"):
         if row["document_id"] in docs or not is_bulletin(row["document_title"]):
+            continue
+        if current is not None and row["document_id"] not in current:
+            logger.warning("выпуска нет в каталоге, пропущен: %s", row["document_title"])
             continue
         period = parse_period(row["document_title"])
         if period is None:
@@ -223,6 +233,7 @@ def core_rows(values: list[dict]) -> list[dict]:
                 "document_id": v["document_id"],
                 "report_period": v["report_period"],
                 "table_id": v["table_id"],
+                "row_index": v["row_index"],
             }
         )
     return out
@@ -263,6 +274,8 @@ def latest_series(core: list[dict]) -> list[dict]:
     """Для каждого (показатель, вид, период) — значение из самого позднего выпуска.
 
     Значение с меткой ``unit_suspect`` уступает значению без метки из более раннего выпуска.
+    ``typo_suspect`` на выбор не влияет: прежний выпуск даёт другую редакцию данных, а не
+    исправленное значение.
     """
     best: dict[tuple, dict] = {}
     for row in core:
@@ -271,8 +284,8 @@ def latest_series(core: list[dict]) -> list[dict]:
         if current is None:
             best[key] = row
             continue
-        rank = (not row["flags"], _report_key(row))
-        if rank > (not current["flags"], _report_key(current)):
+        rank = (row["flags"] != "unit_suspect", _report_key(row))
+        if rank > (current["flags"] != "unit_suspect", _report_key(current)):
             best[key] = row
     return sorted(best.values(), key=lambda r: (r["indicator"], r["mode"], r["period"]))
 
@@ -282,7 +295,7 @@ def checks(core: list[dict], *, tolerance_pct: float = 1.0) -> list[dict]:
     out: list[dict] = []
     by_table: dict[tuple, dict[str, float]] = defaultdict(dict)
     for row in core:
-        if row.get("flags"):
+        if row.get("flags") == "unit_suspect":
             continue  # значение в другой единице исказит сумму; о нём есть отдельная проверка
         by_table[(row["table_id"], row["indicator"], row["period"])][row["mode"]] = row["value"]
 
@@ -353,6 +366,70 @@ def checks(core: list[dict], *, tolerance_pct: float = 1.0) -> list[dict]:
     return out
 
 
+def flag_typos(core: list[dict], values: list[dict], check_rows: list[dict]) -> list[dict]:
+    """Пометить ``typo_suspect`` вероятные опечатки источника; вернуть строки проверок.
+
+    Рассматриваются только таблицы, где сумма видов не сошлась с итогом. Значение помечается,
+    если на опечатку указывают два независимых признака: напечатанный в той же строке темп
+    («в % к …») даёт другое число, и это число закрывает расхождение суммы. Само значение не
+    исправляется, вычисленное по темпу стоит в ``expected`` проверки.
+    """
+    growth: dict[tuple, tuple[str, float]] = {}
+    for v in values:
+        if v["topic"] and v["measure"] == "percent" and v["col_period"]:
+            growth.setdefault((v["table_id"], v["row_index"]), (v["col_period"], v["value"]))
+    by_row: dict[tuple, dict[str, dict]] = defaultdict(dict)
+    for r in core:
+        by_row[(r["table_id"], r["row_index"])][r["period"]] = r
+
+    def from_growth(row: dict) -> float | None:
+        key = (row["table_id"], row["row_index"])
+        period, percent = growth.get(key, ("", 0.0))
+        if not period or not percent:
+            return None
+        previous = f"{int(period[:4]) - 1}{period[4:]}"
+        if row["period"] == period and previous in by_row[key]:
+            return by_row[key][previous]["value"] * percent / 100
+        if row["period"] == previous and period in by_row[key]:
+            return by_row[key][period]["value"] / percent * 100
+        return None
+
+    out: list[dict] = []
+    for check in check_rows:
+        if check["check"] != "total_vs_sum" or check["ok"]:
+            continue
+        gap = check["expected"] - check["actual"]
+        for row in core:
+            if (
+                (row["table_id"], row["indicator"], row["period"])
+                != (check["table_id"], check["indicator"], check["period"])
+                or row["mode"] not in MINTRANS_MODES | OTHER_MODES
+                or row["flags"]
+            ):
+                continue
+            implied = from_growth(row)
+            if implied is None:
+                continue
+            left = gap - (implied - row["value"])
+            if abs(left) > abs(check["expected"]) * TYPO_TOLERANCE:
+                continue
+            row["flags"] = "typo_suspect"
+            out.append(
+                {
+                    "check": "typo_suspect",
+                    "indicator": row["indicator"],
+                    "mode": row["mode"],
+                    "period": row["period"],
+                    "table_id": row["table_id"],
+                    "expected": round(implied, 3),
+                    "actual": row["value"],
+                    "diff_pct": round((row["value"] - implied) / implied * 100, 2),
+                    "ok": False,
+                }
+            )
+    return out
+
+
 def run_bulletin(settings: Settings) -> dict:
     started = utc_now_iso()
     out_dir = settings.data_dir / "datasets"
@@ -360,8 +437,9 @@ def run_bulletin(settings: Settings) -> dict:
     values = value_rows(settings, docs)
     core = core_rows(values)
     flag_unit_jumps(core)
-    series = latest_series(core)
     check_rows = checks(core)
+    check_rows += flag_typos(core, values, check_rows)
+    series = latest_series(core)
     write_csv(out_dir / "bulletin_values.csv", values, VALUE_FIELDS)
     write_csv(out_dir / "bulletin_core.csv", core, CORE_FIELDS)
     write_csv(out_dir / "bulletin_core_series.csv", series, CORE_FIELDS)
@@ -401,9 +479,10 @@ def run_bulletin(settings: Settings) -> dict:
                 "total": sum(1 for c in check_rows if c["check"] == name),
                 "failed": sum(1 for c in check_rows if c["check"] == name and not c["ok"]),
             }
-            for name in ("total_vs_sum", "revision", "unit_suspect")
+            for name in ("total_vs_sum", "revision", "unit_suspect", "typo_suspect")
         },
-        "series_unit_suspect": sum(1 for r in series if r["flags"]),
+        "series_unit_suspect": sum(1 for r in series if r["flags"] == "unit_suspect"),
+        "series_typo_suspect": sum(1 for r in series if r["flags"] == "typo_suspect"),
     }
     write_json(
         settings.catalog_dir / "runs" / f"normalize-bulletin-{started.replace(':', '')}.json",

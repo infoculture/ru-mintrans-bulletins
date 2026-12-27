@@ -2,7 +2,7 @@ import datetime as dt
 import zipfile
 from pathlib import Path
 
-from mintrans_stats.extract.readers import clean_cell, read_docx, trim
+from mintrans_stats.extract.readers import clean_cell, pdf_caption, read_docx, trim
 
 FILES = Path(__file__).parent / "fixtures" / "files"
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
@@ -80,3 +80,18 @@ def test_docx_caption_joins_heading_and_unit_and_skips_page_numbers():
     long = "Число происшествий на транспорте и количество погибших и раненых в январе-сентябре"
     assert docx_caption(["в % к аналогичному периоду предыдущего года", long]) == long
     assert docx_caption(["15"]) == ""
+
+
+def test_pdf_caption_keeps_heading_above_footnote_and_unit():
+    lines = [
+        "1.1. Пассажирские перевозки",
+        "Перевозки пассажиров по видам транспорта общего пользования",
+        "1)",
+        "(миллионов человек)",
+    ]
+    assert pdf_caption(lines) == (
+        "Перевозки пассажиров по видам транспорта общего пользования 1) (миллионов человек)"
+    )
+    assert pdf_caption(lines[1:3]) == (
+        "Перевозки пассажиров по видам транспорта общего пользования 1)"
+    )

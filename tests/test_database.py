@@ -1,6 +1,7 @@
 import json
 
 import duckdb
+import pytest
 
 from mintrans_stats.database import build_database, open_database, open_parquet
 from mintrans_stats.normalize.bulletin import run_bulletin
@@ -112,3 +113,24 @@ def test_parquet_export_opens_as_same_database(two_bulletins):  # noqa: F811
     con = open_database(settings.data_dir)
     assert con.execute(query).fetchone() == from_parquet
     con.close()
+
+
+def test_build_database_rejects_datasets_out_of_sync(two_bulletins):  # noqa: F811
+    settings = two_bulletins
+    _catalog(settings)
+    run_bulletin(settings)
+    build_database(settings)
+    path = settings.data_dir / "bulletin.duckdb"
+    before = path.read_bytes()
+    parquet = {p.name: p.read_bytes() for p in (settings.data_dir / "parquet").iterdir()}
+
+    documents = settings.catalog_dir / "documents.jsonl"
+    rows = documents.read_text("utf-8").splitlines(keepends=True)
+    documents.write_text(rows[0], "utf-8")  # выпуск 200 пропал из каталога
+    with pytest.raises(ValueError, match="200"):
+        build_database(settings)
+    assert path.read_bytes() == before  # прежняя база и Parquet на месте
+    assert {p.name: p.read_bytes() for p in (settings.data_dir / "parquet").iterdir()} == parquet
+
+    run_bulletin(settings)
+    assert build_database(settings)["rows"]["issues"] == 1

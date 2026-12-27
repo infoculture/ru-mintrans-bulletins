@@ -1,7 +1,7 @@
 # Сайт Минтранса отвечает только российским IP; см. docs/operations.md
 MINTRANS_PROXY ?=
 
-.PHONY: venv collect build test notebook notebook-run all
+.PHONY: venv collect build test notebook lab notebook-run all
 
 venv:
 	uv sync
@@ -24,6 +24,8 @@ test:
 # Тетрадка с примерами: зависимости группы notebook и JupyterLab
 notebook:
 	uv run --group notebook jupyter lab docs/examples.ipynb
+
+lab: notebook
 
 # Пересчитать тетрадку и сохранить результаты ячеек в файл
 notebook-run:

@@ -24,6 +24,7 @@ from . import __version__
 from .classify import is_bulletin
 from .config import Settings
 from .normalize.parsing import parse_period
+from .sources.sittings import SITTING_BULLETIN_URLS
 from .utils import read_jsonl, utc_now_iso, write_json
 
 logger = logging.getLogger(__name__)
@@ -226,12 +227,22 @@ def build_database(
             "core_series": _load_csv(con, "core_series", datasets / "bulletin_core_series.csv"),
             "checks": _load_csv(con, "checks", datasets / "bulletin_checks.csv"),
         }
+        orphans = con.execute(
+            "SELECT DISTINCT document_id FROM table_values "
+            "WHERE table_id NOT IN (SELECT table_id FROM source_tables) ORDER BY 1"
+        ).fetchall()
+        if orphans:
+            raise ValueError(
+                "наборы не соответствуют каталогу, запустите mintrans-stats normalize; "
+                f"нет в каталоге: {', '.join(str(r[0]) for r in orphans)}"
+            )
         _add_views_and_comments(con)
         info = {
             "built_at": utc_now_iso(),
             "mintrans_stats_version": __version__,
             "duckdb_version": duckdb.__version__,
             "source": "https://mintrans.gov.ru/ministry/results/180/documents",
+            "supplemental_sources": ", ".join(SITTING_BULLETIN_URLS),
             "periods": f"{min(r[5] for r in issues)} — {max(r[5] for r in issues)}"
             if issues
             else "",
