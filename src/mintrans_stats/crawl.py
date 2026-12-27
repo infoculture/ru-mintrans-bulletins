@@ -4,7 +4,10 @@
 
 * раздел «Статистика» (``/ministry/results/180/documents``) — в нём почти все выпуски;
 * поиск по названиям (``/documents?type=0&q=...``) — выпуски, опубликованные вне раздела
-  (например, «Январь–сентябрь 2017»).
+  (например, «Январь–сентябрь 2017»);
+* материалы итоговой коллегии — отдельные файлы бюллетеня без карточки документа. Выпуск
+  берётся отсюда, только если за тот же период нет обычной карточки с файлом. Если страница
+  недоступна или бюллетеня на ней нет, это ошибка, а выпуск остаётся из прошлого каталога.
 
 В каталог попадают только документы, чьё название похоже на выпуск бюллетеня
 (``classify.is_bulletin``); остальные документы раздела и выдачи поиска лишь считаются.
@@ -25,15 +28,18 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .classify import is_bulletin
 from .config import STATISTICS_SECTION_ID, Settings
 from .http import BlockedError, MintransClient, MintransError
+from .normalize.parsing import parse_period
 from .sources.documents import DocumentPage, parse_document
 from .sources.listing import DocumentRef
 from .sources.results import iter_section
 from .sources.search import iter_search
-from .utils import utc_now_iso, write_json, write_jsonl
+from .sources.sittings import SITTING_BULLETIN_URLS, parse_sitting_bulletins
+from .utils import read_jsonl, utc_now_iso, write_json, write_jsonl
 from .validate import ValidationError, validate_row
 
 logger = logging.getLogger(__name__)
@@ -121,6 +127,55 @@ def file_rows(document: dict, page: DocumentPage) -> list[dict]:
     ]
 
 
+def sitting_issues(
+    client: MintransClient, url: str, *, refresh: bool
+) -> list[tuple[dict, list[dict]]]:
+    """Выпуски со страницы материалов коллегии: пары (документ, строки файлов).
+
+    Страница указана в настройках именно потому, что на ней есть бюллетень, поэтому страница
+    без выпусков — ошибка (скорее всего, сменилась вёрстка), а не пустой результат.
+    """
+    pages = parse_sitting_bulletins(client.get_text(url, refresh=refresh), url)
+    if not pages:
+        raise MintransError("на странице не найден бюллетень; возможно, изменилась вёрстка")
+    issues = []
+    for page in pages:
+        published = page.published_at.isoformat() if page.published_at else None
+        record = {
+            "document_id": page.document_id,
+            "document_url": url,
+            "type_id": "sitting",
+            "title": page.title,
+            "published_at": published,
+            "listed_date": published,
+            "description": page.description,
+            "sources": [{"kind": "sitting", "url": url}],
+            "files_count": len(page.attachments),
+            "crawled_at": utc_now_iso(),
+        }
+        rows = file_rows(record, page)
+        for row in rows:
+            validate_row(row)
+        issues.append((record, rows))
+    return issues
+
+
+def previous_sitting_issues(catalog: Path, url: str) -> list[tuple[dict, list[dict]]]:
+    """Выпуски с этой страницы из прошлого каталога: сбой страницы не должен их стирать."""
+    documents, files = catalog / "documents.jsonl", catalog / "files.jsonl"
+    if not documents.is_file() or not files.is_file():
+        return []
+    source = {"kind": "sitting", "url": url}
+    rows: dict[str, list[dict]] = {}
+    for row in read_jsonl(files):
+        rows.setdefault(row["document_id"], []).append(row)
+    return [
+        (doc, rows.get(doc["document_id"], []))
+        for doc in read_jsonl(documents)
+        if source in doc.get("sources", [])
+    ]
+
+
 def run_crawl(
     client: MintransClient,
     settings: Settings,
@@ -128,6 +183,7 @@ def run_crawl(
     sections: tuple[int, ...] | list[int] = DEFAULT_SECTIONS,
     queries: tuple[str, ...] | list[str] = DEFAULT_QUERIES,
     refresh: bool = False,
+    supplemental_urls: tuple[str, ...] | list[str] = SITTING_BULLETIN_URLS,
 ) -> dict:
     started = utc_now_iso()
     catalog = settings.catalog_dir
@@ -166,6 +222,43 @@ def run_crawl(
             "[%s/%s] выпуск %s: файлов %s", idx, len(bulletins), item.ref.document_id, len(rows)
         )
 
+    known_file_ids = {f["file_id"] for f in files}
+    with_files = {f["document_id"] for f in files}
+    known_periods = {parse_period(d["title"]) for d in documents if d["document_id"] in with_files}
+    for url in supplemental_urls:
+        try:
+            issues = sitting_issues(client, url, refresh=refresh)
+        except BlockedError:
+            raise
+        except (MintransError, ValidationError) as exc:
+            errors.append({"url": url, "error": str(exc)})
+            issues = previous_sitting_issues(catalog, url)
+            logger.error(
+                "материалы коллегии %s: %s; оставлено выпусков из прошлого каталога: %s",
+                url,
+                exc,
+                len(issues),
+            )
+        new = 0
+        for record, rows in issues:
+            period = parse_period(record["title"])
+            if (period and period in known_periods) or any(
+                row["file_id"] in known_file_ids for row in rows
+            ):
+                logger.info(
+                    "выпуск из материалов коллегии уже есть в каталоге: %s", record["title"]
+                )
+                continue
+            new += 1
+            documents.append(record)
+            files.extend(rows)
+            known_file_ids.update(row["file_id"] for row in rows)
+            known_periods.add(period)
+            logger.info(
+                "выпуск %s в материалах коллегии: %s", record["document_id"], record["title"]
+            )
+        source_stats[f"sitting:{url}"] = {"documents": len(issues), "new": new}
+
     documents.sort(key=lambda d: int(d["document_id"]), reverse=True)
     order = {d["document_id"]: n for n, d in enumerate(documents)}
     files.sort(key=lambda f: order[f["document_id"]])  # порядок файлов внутри документа сохранён
@@ -177,7 +270,10 @@ def run_crawl(
         "started_at": started,
         "finished_at": utc_now_iso(),
         "sources": source_stats,
-        "documents_found": len(found),
+        "documents_found": len(found)
+        + sum(
+            stat["new"] for source, stat in source_stats.items() if source.startswith("sitting:")
+        ),
         "bulletins": len(documents),
         "bulletins_outside_sections": sorted(
             (d["document_id"] for d in documents if not _from_section(d)), key=int

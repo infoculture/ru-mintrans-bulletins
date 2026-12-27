@@ -51,6 +51,23 @@ def test_parse_listing_fallback_without_cards():
     ]
 
 
+def test_parse_listing_current_cards():
+    html = """
+    <article class="docs__section-item">
+      <span class="docs__section-item-date">11 Декабря 2025</span>
+      <a class="docs__section-item-title" href="/documents/7/15038">Бюллетень</a>
+      <a href="/file/552522">Файл</a>
+    </article>"""
+    assert parse_listing(html) == [
+        DocumentRef(
+            document_id="15038",
+            url="https://mintrans.gov.ru/documents/7/15038",
+            title="Бюллетень",
+            listed_date=date(2025, 12, 11),
+        )
+    ]
+
+
 def test_document_ref_from_href():
     assert document_ref_from_href("/documents/7/990").document_id == "990"
     assert document_ref_from_href("/documents/11/15714?type=11").type_id == "11"

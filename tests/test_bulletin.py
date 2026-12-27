@@ -171,3 +171,69 @@ def test_flag_unit_jumps_marks_thousands_among_millions():
     assert [r["flags"] for r in rows[-2:]] == ["", "unit_suspect"]
     best = {r["period"]: r for r in latest_series(rows)}
     assert best["2023-01..06"]["value"] == 0.211  # помеченное значение уступает раннему
+
+
+def _typo_bulletin(settings, road_2024: str, road_growth: str) -> None:
+    title = "ТРАНСПОРТ РОССИИ. Информационно-статистический бюллетень. {} год"
+    header = ["", "2024 г.", "2025 г.", "2025 г. в % к 2024 г."]
+    earlier = ["", "2023 г.", "2024 г.", "2024 г. в % к 2023 г."]
+    tables: list[dict] = []
+    _add_table(settings, tables, "300", 1, CAPTION, [
+        earlier,
+        ["Транспорт отраслей Минтранса России", "8 200,0", "8 364,0", "102,0"],
+        ["железнодорожный", "1 200,0", "1 324,1", "110,34"],
+        ["автомобильный", "7 000,0", "7 039,9", "100,57"],
+    ])  # fmt: skip
+    _add_table(settings, tables, "400", 1, CAPTION, [
+        header,
+        ["Транспорт отраслей Минтранса России", "8 097,5", "8 107,0", "100,12"],
+        ["железнодорожный", "1 183,9", "1 116,8", "94,34"],
+        ["автомобильный", road_2024, "6 864,5", road_growth],
+        ["морской", "31,9", "34,7", "108,67"],
+        ["внутренний водный", "105,4", "90,6", "85,98"],
+    ])  # fmt: skip
+    _jsonl(settings.catalog_dir / "downloads.jsonl", [
+        {"document_id": "300", "document_title": title.format(2024)},
+        {"document_id": "400", "document_title": title.format(2025)},
+    ])  # fmt: skip
+    _jsonl(settings.catalog_dir / "tables.jsonl", tables)
+
+
+def test_typo_is_flagged_but_value_is_kept(settings):
+    _typo_bulletin(settings, "6 675,9", "101,31")  # в источнике, вероятно, 6 775,9
+    summary = run_bulletin(settings)
+    out = settings.data_dir / "datasets"
+    flagged = [r for r in _read(out / "bulletin_core.csv") if r["flags"]]
+    assert [(r["mode"], r["period"], r["value"], r["flags"]) for r in flagged] == [
+        ("road", "2024-01..12", "6675.9", "typo_suspect")
+    ]
+    # ряд по-прежнему берёт последний выпуск, а не прежнюю редакцию 7 039,9
+    series = {(r["mode"], r["period"]): r for r in _read(out / "bulletin_core_series.csv")}
+    road = series[("road", "2024-01..12")]
+    assert (road["value"], road["flags"], road["document_id"]) == ("6675.9", "typo_suspect", "400")
+    checks = {c["check"]: c for c in _read(out / "bulletin_checks.csv") if c["ok"] == "False"}
+    assert float(checks["typo_suspect"]["expected"]) == pytest.approx(6775.7, abs=0.1)
+    assert checks["typo_suspect"]["actual"] == "6675.9"
+    assert checks["total_vs_sum"]["period"] == "2024-01..12"
+    assert summary["series_typo_suspect"] == 1 and summary["series_unit_suspect"] == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "growth"),
+    [
+        ("6 675,9", "102,83"),  # сумма не сходится, но темп согласован со значением
+        ("6 775,9", "104,00"),  # темп не согласован, но сумма сходится
+        ("6 675,9", "104,00"),  # темп даёт число, которое сумму не закрывает
+    ],
+)
+def test_typo_needs_both_signs(settings, value, growth):
+    _typo_bulletin(settings, value, growth)
+    assert run_bulletin(settings)["checks"]["typo_suspect"]["total"] == 0
+
+
+def test_run_bulletin_skips_issue_missing_from_catalog(two_bulletins):
+    settings = two_bulletins
+    _jsonl(settings.catalog_dir / "documents.jsonl", [{"document_id": "200"}])
+    assert run_bulletin(settings)["bulletins"] == 1
+    values = _read(settings.data_dir / "datasets" / "bulletin_values.csv")
+    assert {v["document_id"] for v in values} == {"200"}
